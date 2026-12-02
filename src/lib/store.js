@@ -403,6 +403,29 @@ export const markActionStarted = () => kv.set(ACTION_KEY, { at: new Date().toISO
 export const getActionStarted = () => kv.get(ACTION_KEY);
 
 // ---------------------------------------------------------------------------
+// Jira's hourly limit (lib/hourly-limit.js keeps the keys): what this site
+// spent in the current clock hour (`hourly-limit:spent`) and, for two
+// minutes, an administrator check that passed (`hourly-limit:admin:<hash>`).
+// Neither holds an account ID: the check is kept under a hash of it.
+// ---------------------------------------------------------------------------
+
+/**
+ * The storage handed to the kit. Each record carries its own time, so if
+ * the service ever refuses the expiry it is written without one.
+ */
+export const limitStore = {
+  get: (key) => kvs.get(key),
+  async set(key, value, options) {
+    try {
+      await kvs.set(key, value, options?.ttl ? { ttl: options.ttl } : undefined);
+    } catch (err) {
+      if (!options?.ttl) throw err;
+      await kvs.set(key, value);
+    }
+  },
+};
+
+// ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
 

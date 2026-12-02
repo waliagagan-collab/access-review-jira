@@ -21,7 +21,7 @@ import { TIMING } from '../src/lib/store.js';
 export function installFakes() {
   const data = new Map();
   const pushed = [];
-  const hooks = { beforeGet: null, beforeSet: null, failStorage: 0, failPush: null, admin: true, jira: null, calls: [], writes: [], reported: [], closed: [] };
+  const hooks = { beforeGet: null, beforeSet: null, failStorage: 0, failPush: null, admin: true, jira: null, calls: [], writes: [], reported: [], closed: [], queued: [] };
   const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
   // Every storage call yields once, so calls made side by side interleave.
   const turn = () => new Promise((resolve) => setImmediate(resolve));
@@ -85,6 +85,7 @@ export function installFakes() {
   Queue.prototype.push = async function push(event) {
     if (hooks.failPush) throw hooks.failPush;
     pushed.push(clone(event.body));
+    hooks.queued.push(clone(event)); // the whole event, with its delay
     return { jobId: 'job' };
   };
 

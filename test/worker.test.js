@@ -30,8 +30,9 @@ const SITE = {
     { groupId: 'g-empty', name: 'old-contractors', members: [] },
   ],
   swept: [{ fields: { created: recently, creator: person('swept'), reporter: person('swept') } }],
-  // The per-user query finds the commenter only through updatedBy().
-  active: (id, jql) => id === 'admin-1' || (id === 'commenter' && jql.includes('issue in updatedBy("commenter", "-90d")')),
+  // The per-user query finds the commenter only through updatedBy(), for a
+  // window of 90 days or more, as Jira does: every clause widens with the window.
+  active: (id, jql) => id === 'admin-1' || (id === 'commenter' && Number(/issue in updatedBy\("commenter", "-(\d+)d"\)/.exec(jql)?.[1]) >= 90),
 };
 
 const start = async () => {

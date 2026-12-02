@@ -22,10 +22,12 @@ import {
   getSettings,
   saveSettings,
   markActionStarted,
+  limitStore,
 } from './lib/store.js';
 import { fetchUsersBulk } from './lib/jira.js';
-import { adminOnly } from './lib/admin.js';
+import { adminOnly, checkAdmin } from './lib/admin.js';
 import { normaliseDays, isStale, licenseGate, licenseMessage } from './lib/scan.js';
+import { openRun, mustWait, busyMessage, waitMessage, isWaiting } from './lib/hourly-limit.js';
 import {
   normaliseDecision,
   normaliseNote,
@@ -49,6 +51,11 @@ const resolver = new Resolver();
 // Every resolver is admin-only. Defining through this helper means a new
 // resolver can't be added without the check.
 const define = (key, fn) => resolver.define(key, adminOnly(fn));
+// Resolvers that only read (the status poll, the settings, opening a review)
+// accept a check that passed in the last two minutes, so a poll every 15
+// seconds does not ask Jira every time. Everything that changes a review, the
+// settings or a snapshot uses `define` and asks Jira each time.
+const readOnly = { define: (key, fn) => resolver.define(key, adminOnly(fn, checkAdmin, { readOnly: true })) };
 const queue = new Queue({ key: 'scan-queue' });
 
 // A review is read in calls of this many stored row pages (1,000 rows for a
@@ -203,13 +210,20 @@ async function resumePaused() {
   return getScanState();
 }
 
-define('getStatus', async () => {
+/**
+ * Reads storage only (and, at most every two minutes, the administrator
+ * check). While a snapshot waits for Jira's hourly limit, `waiting` is the
+ * sentence the page shows; such a snapshot is never stale.
+ */
+readOnly.define('getStatus', async () => {
   const [found, reviews] = await Promise.all([getScanState(), listReviews()]);
   const state = found?.status === 'running' && found.paused ? await resumePaused() : found;
+  const at = Date.now();
   return {
     ok: true,
     state: state ?? null,
-    stale: isStale(state),
+    stale: isStale(state, at),
+    waiting: state?.status === 'running' && isWaiting(state.wait, at) ? waitMessage('Jira', state.wait, at, 'The snapshot') : null,
     reviews: reviews.map(summaryOf),
   };
 });
@@ -222,19 +236,24 @@ define('getStatus', async () => {
  * and group names are attached the same way. A closed account's row carries
  * a marker instead of the ID (personal data report): it shows as "Closed
  * account", with no email.
+ *
+ * `withNames: false` leaves the people's names out (null): the page asks for
+ * that after a bulk decision, a sign-off or a reopen, and keeps the names it
+ * already has. `run` counts the look-ups as a screen read.
  */
-async function decorate(meta, groups, rows) {
-  const [people, decisions] = await Promise.all([fetchUsersBulk(rows.map((r) => r.accountId)), getDecisions(meta)]);
+async function decorate(meta, groups, rows, { run = null, withNames = true } = {}) {
+  const [people, decisions] = await Promise.all([withNames ? fetchUsersBulk(rows.map((r) => r.accountId), run) : {}, getDecisions(meta)]);
   const groupName = Object.fromEntries(groups.map((g) => [g.id, g.name]));
   // Reviews saved before rows carried their own flags have a capped list.
   const added = new Set(meta.changes?.added ?? []);
   const becameAdmin = new Set(meta.changes?.becameAdmin ?? []);
+  const unnamed = withNames ? '(unknown)' : null;
   return rows.map((r) => {
     const d = decisions[r.accountId];
     const closed = isClosedAccount(r.accountId);
     return {
       ...r,
-      displayName: closed ? CLOSED_ACCOUNT_NAME : (people[r.accountId]?.displayName ?? '(unknown)'),
+      displayName: closed ? CLOSED_ACCOUNT_NAME : (people[r.accountId]?.displayName ?? unnamed),
       email: closed ? null : (people[r.accountId]?.email ?? null),
       groupNames: (r.groups ?? []).map((id) => groupName[id] ?? id),
       decision: d?.decision ?? null,
@@ -248,39 +267,58 @@ async function decorate(meta, groups, rows) {
   });
 }
 
-define('getReview', async ({ payload }) => {
+/**
+ * A page of a review (1,000 rows), with names looked up in Jira: about 2
+ * points a person, counted as a screen read of this site. `names: false`
+ * (the page after a bulk decision, a sign-off or a reopen, when the people
+ * are the same) looks up only the admins who started, decided, signed off or
+ * reopened, and leaves out the people who left since the review before
+ * (`gone` is null). When Jira's hourly limit is used up the answer is
+ * `limited` with words that say when to try again.
+ */
+readOnly.define('getReview', async ({ payload }) => {
   const meta = await getReviewMeta(String(payload?.reviewId ?? ''));
   if (!meta) return { ok: false, error: 'That review was not found.' };
   const pages = Math.max(1, Math.ceil((meta.pages ?? 0) / ROW_PAGES_PER_CALL));
   const page = Math.min(pages - 1, Math.max(0, Math.floor(Number(payload?.page) || 0)));
+  const withNames = payload?.names !== false;
   const groups = await getReviewGroups(meta);
   const stored = await getReviewRowPages(meta.id, page * ROW_PAGES_PER_CALL, (page + 1) * ROW_PAGES_PER_CALL);
-  const rows = await decorate(meta, groups, stored);
-  const history = signoffHistory(meta);
-  // People who were in the previous review and are not in this one are not
-  // among the rows, so their names are looked up here, with the first page.
-  const goneIds = page === 0 ? (meta.changes?.removed ?? []) : [];
-  const names = await fetchUsersBulk(
-    [meta.startedBy, meta.completedBy, ...history.flatMap((h) => [h.completedBy, h.reopenedBy]), ...rows.map((r) => r.decidedBy), ...goneIds].filter(Boolean)
-  );
-  // A "who" field the personal data report cleared reads "Closed account".
-  const name = (id, closed = false) => whoName(id, closed, names);
-  const { groups: inline, ...rest } = withSignoffs(meta);
-  return {
-    ok: true,
-    // The group table travels with the first page only; later pages are rows.
-    review: {
-      ...rest,
-      groups: page === 0 ? groups : [],
-      startedByName: name(meta.startedBy, meta.startedByClosed),
-      completedByName: name(rest.completedBy, rest.completedByClosed),
-      signoffs: history.map((h) => ({ ...h, completedByName: name(h.completedBy, h.completedByClosed), reopenedByName: name(h.reopenedBy, h.reopenedByClosed) })),
-      gone: goneIds.map((id) => ({ accountId: id, displayName: name(id), email: names[id]?.email ?? null })),
-    },
-    rows: rows.map((r) => ({ ...r, decidedByName: name(r.decidedBy, r.decidedByClosed) })),
-    page,
-    pages,
-  };
+  const run = await openRun(limitStore, Date.now, 'screen');
+  try {
+    const rows = await decorate(meta, groups, stored, { run, withNames });
+    const history = signoffHistory(meta);
+    // People who were in the previous review and are not in this one are not
+    // among the rows, so their names are looked up here, with the first page.
+    const goneIds = page === 0 && withNames ? (meta.changes?.removed ?? []) : [];
+    const names = await fetchUsersBulk(
+      [meta.startedBy, meta.completedBy, ...history.flatMap((h) => [h.completedBy, h.reopenedBy]), ...rows.map((r) => r.decidedBy), ...goneIds].filter(Boolean),
+      run
+    );
+    // A "who" field the personal data report cleared reads "Closed account".
+    const name = (id, closed = false) => whoName(id, closed, names);
+    const { groups: inline, ...rest } = withSignoffs(meta);
+    return {
+      ok: true,
+      // The group table travels with the first page only; later pages are rows.
+      review: {
+        ...rest,
+        groups: page === 0 ? groups : [],
+        startedByName: name(meta.startedBy, meta.startedByClosed),
+        completedByName: name(rest.completedBy, rest.completedByClosed),
+        signoffs: history.map((h) => ({ ...h, completedByName: name(h.completedBy, h.completedByClosed), reopenedByName: name(h.reopenedBy, h.reopenedByClosed) })),
+        gone: withNames ? goneIds.map((id) => ({ accountId: id, displayName: name(id), email: names[id]?.email ?? null })) : null,
+      },
+      rows: rows.map((r) => ({ ...r, decidedByName: name(r.decidedBy, r.decidedByClosed) })),
+      page,
+      pages,
+    };
+  } catch (err) {
+    if (mustWait(err)) return { ok: false, limited: true, error: busyMessage('Jira', err.waitMs) };
+    throw err;
+  } finally {
+    await run.close();
+  }
 });
 
 // --- decisions -------------------------------------------------------------------------
@@ -430,7 +468,7 @@ define('deleteReview', async ({ payload }) => {
 
 // --- settings -------------------------------------------------------------------------------
 
-define('getSettings', async () => ({ ok: true, settings: await getSettings() }));
+readOnly.define('getSettings', async () => ({ ok: true, settings: await getSettings() }));
 
 // The review request is shown once per site, after a review has been signed
 // off. Closing it is remembered here so no admin sees it again.

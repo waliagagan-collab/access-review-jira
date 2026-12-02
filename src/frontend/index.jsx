@@ -46,6 +46,16 @@ const fmtTime = (iso) => utcStamp(iso) || '—';
 const totalsText = (s) => (s ? `${s.keep ?? 0} keep, ${s.remove ?? 0} remove, ${s.flag ?? 0} follow up, ${s.undecided ?? 0} undecided` : 'totals not recorded');
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
+// The status is read every 15 seconds while a snapshot runs. The call reads
+// storage only; Jira is asked whether you are an administrator at most every
+// two minutes (3 points), so a page left open costs little.
+const POLL_MS = 15_000;
+
+/** A refused call as an error. `limited`: Jira's hourly limit or a short "slow down"; its words are shown as they are. */
+const refused = (res) => Object.assign(new Error(res?.error ?? 'refused'), { limited: Boolean(res?.limited) });
+/** The words for a failed action: the server's words when Jira asked to wait, otherwise what failed and why. */
+const failText = (what, err) => (err?.limited ? err.message : `${what}: ${err?.message ?? 'no response'}.`);
+
 const phaseText = (s) => {
   switch (s?.phase) {
     case 'roles':
@@ -204,7 +214,9 @@ function ReviewPanel({ gate, status, refresh, review, rows, setRows, reload, loa
   };
   useEffect(() => {
     invoke('getSettings')
-      .then((res) => setReviewHidden(Boolean(res?.settings?.reviewPromptHiddenAt)))
+      .then((res) => {
+        if (res?.ok) setReviewHidden(Boolean(res.settings?.reviewPromptHiddenAt));
+      })
       .catch(() => {});
   }, []);
 
@@ -216,7 +228,7 @@ function ReviewPanel({ gate, status, refresh, review, rows, setRows, reload, loa
   // Poll only while a snapshot is actually being built.
   useEffect(() => {
     if (!running) return undefined;
-    const id = setInterval(refresh, 3000);
+    const id = setInterval(refresh, POLL_MS);
     return () => clearInterval(id);
   }, [running, refresh]);
 
@@ -244,10 +256,10 @@ function ReviewPanel({ gate, status, refresh, review, rows, setRows, reload, loa
     setMessage(null);
     try {
       const res = await invoke('cancelScan');
-      if (!res?.ok) throw new Error(res?.error ?? 'refused');
+      if (!res?.ok) throw refused(res);
       await refresh();
     } catch (err) {
-      setMessage(`Could not cancel the snapshot: ${err?.message ?? 'no response'}.`);
+      setMessage(failText('Could not cancel the snapshot', err));
     } finally {
       setBusy(false);
     }
@@ -266,7 +278,7 @@ function ReviewPanel({ gate, status, refresh, review, rows, setRows, reload, loa
     const send = async () => {
       try {
         const res = await invoke('setDecision', { reviewId, accountId: row.accountId, decision, note });
-        if (!res?.ok) throw new Error(res?.error ?? 'refused');
+        if (!res?.ok) throw refused(res);
         setRows((prev) =>
           prev.map((r) =>
             r.accountId === row.accountId
@@ -276,7 +288,7 @@ function ReviewPanel({ gate, status, refresh, review, rows, setRows, reload, loa
         );
       } catch (err) {
         setRows((prev) => prev.map((r) => (r.accountId === row.accountId ? { ...r, ...previous } : r)));
-        setMessage(`Could not save that decision: ${err?.message ?? 'no response'}.`);
+        setMessage(failText('Could not save that decision', err));
       } finally {
         setPending((n) => n - 1);
       }
@@ -291,10 +303,11 @@ function ReviewPanel({ gate, status, refresh, review, rows, setRows, reload, loa
       await sending.current;
       // The server picks the rows from the stored review, so the request stays small on any site.
       const res = await invoke('setDecisionsBulk', { reviewId: review.id, decision: 'keep' });
-      if (!res?.ok) throw new Error(res?.error ?? 'refused');
-      await reload();
+      if (!res?.ok) throw refused(res);
+      // The same people with new decisions: the names on the page are kept.
+      await reload({ keepNames: true });
     } catch (err) {
-      setMessage(`Could not mark them: ${err?.message ?? 'no response'}.`);
+      setMessage(failText('Could not mark them', err));
     } finally {
       setBusy(false);
     }
@@ -310,15 +323,15 @@ function ReviewPanel({ gate, status, refresh, review, rows, setRows, reload, loa
       if (res?.changed) {
         // Storage does not hold what this page shows. Nothing was signed; show what is stored.
         setMessage(res.error);
-        await reload();
+        await reload({ keepNames: true });
         return;
       }
-      if (!res?.ok) throw new Error(res?.error ?? 'refused');
+      if (!res?.ok) throw refused(res);
       setJustCompleted(true);
       await refresh();
-      await reload();
+      await reload({ keepNames: true });
     } catch (err) {
-      setMessage(`Could not sign off: ${err?.message ?? 'no response'}.`);
+      setMessage(failText('Could not sign off', err));
     } finally {
       setBusy(false);
     }
@@ -328,12 +341,12 @@ function ReviewPanel({ gate, status, refresh, review, rows, setRows, reload, loa
     setBusy(true);
     try {
       const res = await invoke('reopenReview', { reviewId: review.id });
-      if (!res?.ok) throw new Error(res?.error ?? 'refused');
+      if (!res?.ok) throw refused(res);
       setJustCompleted(false);
       await refresh();
-      await reload();
+      await reload({ keepNames: true });
     } catch (err) {
-      setMessage(`Could not reopen: ${err?.message ?? 'no response'}.`);
+      setMessage(failText('Could not reopen', err));
     } finally {
       setBusy(false);
     }
@@ -430,7 +443,9 @@ function ReviewPanel({ gate, status, refresh, review, rows, setRows, reload, loa
             <Text>
               {state.paused
                 ? `${phaseText(state)}. The snapshot is paused. It continues while this page is open.`
-                : `${phaseText(state)}. You can leave this page — the snapshot continues.`}
+                : status?.waiting
+                  ? `${phaseText(state)}. ${status.waiting}`
+                  : `${phaseText(state)}. You can leave this page — the snapshot continues.`}
             </Text>
             <Button appearance="subtle" spacing="compact" onClick={cancel} isDisabled={busy}>
               Cancel snapshot
@@ -977,6 +992,7 @@ const App = () => {
   const [toDelete, setToDelete] = useState(null);
   const [deleteError, setDeleteError] = useState(null);
   const [statusError, setStatusError] = useState(false);
+  const [statusNote, setStatusNote] = useState(null);
 
   useEffect(() => {
     view
@@ -987,10 +1003,17 @@ const App = () => {
 
   // Polled on a timer while a snapshot runs, so a transient failure must not
   // throw into the interval and must not blank out what is already on screen.
+  // When Jira could not answer the administrator check just now (`limited`),
+  // the page keeps what it shows and says so.
   const refresh = useCallback(async () => {
     try {
       const res = await invoke('getStatus');
+      if (res?.limited) {
+        setStatusNote(res.error);
+        return res;
+      }
       setStatus(res);
+      setStatusNote(null);
       setStatusError(false);
       return res;
     } catch {
@@ -1019,31 +1042,72 @@ const App = () => {
 
   // A review arrives in pages; the table fills as they land. Switching review
   // mid-load abandons the earlier load.
+  //
+  // `keepNames`: after a bulk decision, a sign-off or a reopen the people are
+  // the same, so the rows are read again without names (Jira is asked only
+  // about the admins who decided or signed) and the page keeps the names it
+  // has. If a row comes back that the page has no name for, the review is
+  // read again in full.
   const loadSeq = useRef(0);
-  const reload = useCallback(async () => {
-    if (!currentId) return;
-    const seq = ++loadSeq.current;
-    const current = () => seq === loadSeq.current;
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const first = await invoke('getReview', { reviewId: currentId, page: 0 });
-      if (!first?.ok) throw new Error(first?.error ?? 'could not load the review');
-      if (!current()) return;
-      setData(first);
-      setRows(first.rows ?? []);
-      for (let p = 1; p < (first.pages ?? 1); p++) {
-        const res = await invoke('getReview', { reviewId: currentId, page: p });
-        if (!res?.ok) throw new Error(res?.error ?? 'could not load the review');
+  const shown = useRef({ id: null, rows: [] });
+  shown.current = { id: data?.review?.id ?? null, rows };
+  const reload = useCallback(
+    async ({ keepNames = false } = {}) => {
+      if (!currentId) return;
+      const seq = ++loadSeq.current;
+      const current = () => seq === loadSeq.current;
+      const read = async (page, known) => {
+        const res = await invoke('getReview', { reviewId: currentId, page, ...(known ? { names: false } : {}) });
+        if (!res?.ok) throw refused(res);
+        if (!known) return res;
+        const rows = (res.rows ?? []).map((r) => {
+          const had = known.get(r.accountId);
+          return r.displayName == null && had?.displayName != null ? { ...r, displayName: had.displayName, email: had.email ?? null } : r;
+        });
+        if (rows.some((r) => r.displayName == null)) throw Object.assign(new Error('a row the page has no name for'), { unnamed: true });
+        return { ...res, rows };
+      };
+      const load = async (known) => {
+        const first = await read(0, known);
         if (!current()) return;
-        setRows((prev) => prev.concat(res.rows ?? []));
+        if (known) {
+          // The rows on screen stay until every page is back, then change at once.
+          const all = [...first.rows];
+          for (let p = 1; p < (first.pages ?? 1); p++) {
+            const res = await read(p, known);
+            if (!current()) return;
+            all.push(...res.rows);
+          }
+          setData((prev) => ({ ...first, review: { ...first.review, gone: first.review?.gone ?? prev?.review?.gone ?? [] } }));
+          setRows(all);
+          return;
+        }
+        setData(first);
+        setRows(first.rows ?? []);
+        for (let p = 1; p < (first.pages ?? 1); p++) {
+          const res = await read(p, null);
+          if (!current()) return;
+          setRows((prev) => prev.concat(res.rows ?? []));
+        }
+      };
+      const known = keepNames && shown.current.id === currentId ? new Map(shown.current.rows.map((r) => [r.accountId, r])) : null;
+      setLoading(true);
+      setLoadError(null);
+      try {
+        try {
+          await load(known);
+        } catch (err) {
+          if (!err?.unnamed) throw err;
+          await load(null);
+        }
+      } catch (err) {
+        if (current()) setLoadError(failText('Could not load the review', err));
+      } finally {
+        if (current()) setLoading(false);
       }
-    } catch (err) {
-      if (current()) setLoadError(`Could not load the review: ${err?.message ?? 'no response'}.`);
-    } finally {
-      if (current()) setLoading(false);
-    }
-  }, [currentId]);
+    },
+    [currentId]
+  );
 
   useEffect(() => {
     reload();
@@ -1056,7 +1120,7 @@ const App = () => {
     setDeleteError(null);
     try {
       const res = await invoke('deleteReview', { reviewId: r.id });
-      if (!res?.ok) throw new Error(res?.error ?? 'refused');
+      if (!res?.ok) throw refused(res);
       await refresh();
       if (r.id === currentId) {
         setCurrentId(null);
@@ -1064,7 +1128,7 @@ const App = () => {
         setRows([]);
       }
     } catch (err) {
-      setDeleteError(`Could not delete the review: ${err?.message ?? 'no response'}.`);
+      setDeleteError(failText('Could not delete the review', err));
     } finally {
       setBusy(false);
     }
@@ -1110,6 +1174,11 @@ const App = () => {
       {statusError && !status && (
         <SectionMessage appearance="error" title="Could not load your reviews">
           <Text>The app did not answer. Your reviews are still stored. Refresh the page to try again.</Text>
+        </SectionMessage>
+      )}
+      {statusNote && (
+        <SectionMessage appearance="warning">
+          <Text>{statusNote}</Text>
         </SectionMessage>
       )}
       <Tabs id="access-review-tabs">

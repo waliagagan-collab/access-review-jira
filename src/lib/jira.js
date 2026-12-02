@@ -1,5 +1,6 @@
 import api, { route } from '@forge/api';
 import { isClosedAccount } from './review.js';
+import { spend, isQuotaRefusal, quotaFrom, nextHour, QuotaError } from './hourly-limit.js';
 
 /**
  * Every Jira read the app makes, and every rule about what counts as
@@ -44,7 +45,28 @@ function explain(status, body) {
   return `Jira returned ${status}${detail}`;
 }
 
-async function getJson(path) {
+/**
+ * Before a request of a snapshot: is there room in this site's share for the
+ * most it can cost (ShareError when not), and has Jira not said that the
+ * app's hourly allowance is nearly gone (then the snapshot waits for the next
+ * hour, and what is left is for people using the page). Screen reads are only
+ * counted, never refused here.
+ */
+function before(run, most) {
+  if (!run || run.kind === 'screen' || !most) return;
+  run.check(Date.now, most);
+  if (run.low()) throw new QuotaError(nextHour(Date.now()), Date.now());
+}
+
+/**
+ * One read. `run` is the hourly-limit meter of the work it belongs to
+ * (lib/hourly-limit.js): every answer is counted on it and handed to it, and
+ * the hourly refusal comes out as a QuotaError, which is never retried here.
+ * A short "slow down" 429 is still a `rateLimited` error with the pause Jira
+ * asks for.
+ */
+async function getJson(path, run = null, most = 0) {
+  before(run, most);
   let res;
   try {
     res = await api.asApp().requestJira(path, { headers: HEADERS });
@@ -54,6 +76,9 @@ async function getJson(path) {
     throw err;
   }
 
+  if (!res.ok) spend(run, path, 'GET', null);
+  if (run) run.signal(res);
+  else if (isQuotaRefusal(res)) throw new QuotaError(quotaFrom(res, Date.now())?.until ?? nextHour(Date.now()), Date.now());
   if (res.status === 429) {
     const err = new Error('Rate limited by Jira');
     err.rateLimited = true;
@@ -73,8 +98,17 @@ async function getJson(path) {
     err.retryable = res.status >= 500;
     throw err;
   }
-  return res.json();
+  const data = await res.json();
+  spend(run, path, 'GET', data);
+  return data;
 }
+
+/**
+ * The most each read can cost, in Jira's points: 1 for the request, 1 for
+ * each work item, 2 for each user, group or role (lib/hourly-limit.js).
+ */
+const ROLES_MOST = 1 + 2 * 20; // a site has a handful of application roles
+export const PROBE_MOST = 1 + 1; // a per-user search asks for one work item
 
 // ---------------------------------------------------------------------------
 // Who holds a seat
@@ -100,8 +134,8 @@ export function normaliseRoles(rows) {
     .filter((r) => r.groups.length > 0);
 }
 
-export const fetchApplicationRoles = async () =>
-  normaliseRoles(await getJson(route`/rest/api/3/applicationrole`));
+export const fetchApplicationRoles = async (run) =>
+  normaliseRoles(await getJson(route`/rest/api/3/applicationrole`, run, ROLES_MOST));
 
 /**
  * Pure: raw user rows -> seat-consuming accounts.
@@ -124,9 +158,10 @@ const BULK_CONCURRENCY = 5;
  * Resolve display names and emails for account IDs at read time. The result
  * always reflects current profiles and privacy settings, and it means no
  * name or email is ever written to storage. The marker of a closed account
- * is not an account, so Jira is never asked about one.
+ * is not an account, so Jira is never asked about one. `run`: the screen
+ * read it is counted on (2 points a person).
  */
-export async function fetchUsersBulk(accountIds) {
+export async function fetchUsersBulk(accountIds, run = null) {
   const ids = [...new Set((accountIds ?? []).filter((id) => id && !isClosedAccount(id)))];
   const chunks = [];
   for (let i = 0; i < ids.length; i += BULK_PAGE) chunks.push(ids.slice(i, i + BULK_PAGE));
@@ -135,7 +170,7 @@ export async function fetchUsersBulk(accountIds) {
     const params = new URLSearchParams();
     for (const id of chunk) params.append('accountId', id);
     params.set('maxResults', String(BULK_PAGE));
-    const body = await getJson(route`/rest/api/3/user/bulk?${params}`);
+    const body = await getJson(route`/rest/api/3/user/bulk?${params}`, run);
     for (const u of body?.values ?? []) {
       if (u?.accountId) {
         out[u.accountId] = {
@@ -154,9 +189,9 @@ export async function fetchUsersBulk(accountIds) {
 const GROUP_PAGE = 50; // hard API maximum for /group/member
 
 /** One page of a group's members. `rawCount` counts every active account, bots included. */
-export async function fetchGroupMemberPage(groupId, startAt) {
+export async function fetchGroupMemberPage(groupId, startAt, run) {
   const params = searchParams({ groupId, startAt, maxResults: GROUP_PAGE });
-  const body = await getJson(route`/rest/api/3/group/member?${params}`);
+  const body = await getJson(route`/rest/api/3/group/member?${params}`, run, 1 + 2 * GROUP_PAGE);
   const values = body?.values ?? [];
   return {
     users: filterLicensedUsers(values),
@@ -174,10 +209,12 @@ const GROUP_LIST_PAGE = 100;
 /**
  * One page of every group on the site, including empty ones. The user export
  * in Atlassian Administration leaves empty groups out; a review must not.
+ * The list gives each group's ID and name only, not how many members it has,
+ * so every group's members are read, empty ones included.
  */
-export async function fetchGroupListPage(startAt) {
+export async function fetchGroupListPage(startAt, run) {
   const params = searchParams({ startAt, maxResults: GROUP_LIST_PAGE });
-  const body = await getJson(route`/rest/api/3/group/bulk?${params}`);
+  const body = await getJson(route`/rest/api/3/group/bulk?${params}`, run, 1 + 2 * GROUP_LIST_PAGE);
   const values = body?.values ?? [];
   return {
     groups: values.filter((g) => g?.groupId).map((g) => ({ groupId: g.groupId, name: g.name ?? g.groupId })),
@@ -258,8 +295,8 @@ export const windowStart = (days, at = Date.now()) => at - Number(days) * DAY_MS
 export const buildSweepJql = (days) =>
   `updated >= -${Number(days)}d ORDER BY updated DESC`;
 
-/** One page of recent issue activity. */
-export async function fetchActivityPage(days, nextPageToken, pageSize) {
+/** One page of recent issue activity: 1 point and 1 for each work item. */
+export async function fetchActivityPage(days, nextPageToken, pageSize, run) {
   const params = searchParams({
     jql: buildSweepJql(days),
     maxResults: pageSize,
@@ -269,7 +306,7 @@ export async function fetchActivityPage(days, nextPageToken, pageSize) {
     includeArchivedProjects: true,
     nextPageToken,
   });
-  const body = await getJson(route`/rest/api/3/search/jql?${params}`);
+  const body = await getJson(route`/rest/api/3/search/jql?${params}`, run, 1 + Number(pageSize));
   const issues = body?.issues ?? [];
   return {
     activity: reduceIssues(issues, windowStart(days)),
@@ -313,15 +350,19 @@ export function buildUserActivityJql(accountId, days, { worklog = true } = {}) {
     .join(' OR ');
 }
 
-/** true if the user did anything in Jira within `days`, across all issues the app can see. */
-export async function wasActiveWithin(accountId, days, options) {
+/**
+ * true if the user did anything in Jira within `days`, across all issues the
+ * app can see. 2 points when it finds a work item, 1 when it finds none.
+ * `options`: `worklog` (see buildUserActivityJql) and `run`, the meter.
+ */
+export async function wasActiveWithin(accountId, days, options = {}) {
   const params = searchParams({
     jql: buildUserActivityJql(accountId, days, options),
     maxResults: 1,
     fields: 'id',
     includeArchivedProjects: true,
   });
-  const body = await getJson(route`/rest/api/3/search/jql?${params}`);
+  const body = await getJson(route`/rest/api/3/search/jql?${params}`, options.run ?? null, PROBE_MOST);
   return (body?.issues ?? []).length > 0;
 }
 
@@ -351,15 +392,82 @@ export function classifyDormancy(days, probeResults) {
   };
 }
 
-/** Runs the probes for a candidate the sweep could not vouch for. */
-export async function verifyCandidate(accountId, days, options) {
-  if (await wasActiveWithin(accountId, days, options)) return { active: true };
-
+/**
+ * The order of the probes for one person. `ask(days)` answers whether the
+ * person did anything in that many days.
+ *
+ * Narrow first (the default): the audit window, then each wider probe until
+ * one finds something.
+ *
+ * Widest first: the widest probe, then as narrow first. Every clause of the
+ * query only widens with the window, so nothing in the widest window means
+ * nothing in any narrower one: the person lands in the same band ("Over a
+ * year, or never") for one search instead of three. When the widest window
+ * does find something, the narrower probes run as before and give the same
+ * band, at a higher price; the worker picks the order that costs less for
+ * the people it is finding (see probeCosts).
+ */
+export async function walkProbes(days, widestFirst, ask) {
+  const wider = PROBES.filter((p) => p > days);
   const probeResults = {};
-  for (const p of PROBES) {
-    if (p <= days) continue;
-    probeResults[p] = await wasActiveWithin(accountId, p, options);
+  if (widestFirst && wider.length) {
+    const widest = wider[wider.length - 1];
+    if (!(await ask(widest))) {
+      for (const p of wider) probeResults[p] = false;
+      return { active: false, ...classifyDormancy(days, probeResults) };
+    }
+    probeResults[widest] = true;
+  }
+  if (await ask(days)) return { active: true };
+  for (const p of wider) {
+    if (probeResults[p] !== undefined) break; // the widest window found something
+    probeResults[p] = await ask(p);
     if (probeResults[p]) break; // found the band; no need to look wider
   }
   return { active: false, ...classifyDormancy(days, probeResults) };
+}
+
+/**
+ * Runs the probes for a candidate the sweep could not vouch for.
+ * `options`: `worklog`, `run` (the meter) and `widestFirst` (walkProbes).
+ */
+export async function verifyCandidate(accountId, days, { widestFirst = false, ...options } = {}) {
+  return walkProbes(days, widestFirst, (p) => wasActiveWithin(accountId, p, options));
+}
+
+/**
+ * Pure: the points one person's check costs in each order, by where the
+ * person is found. Index 0: active in the window; index i: first found by
+ * the i-th wider probe; the last index: found nowhere. That index is also
+ * the severity of the person's band (classifyDormancy), and 0 when active.
+ * A search that finds a work item costs 2 points, one that finds none 1.
+ */
+export async function probeCosts(days, widestFirst) {
+  const windows = [Number(days), ...PROBES.filter((p) => p > days)];
+  const out = [];
+  for (let level = 0; level <= windows.length; level++) {
+    let points = 0;
+    await walkProbes(days, widestFirst, async (p) => {
+      const found = level < windows.length && p >= windows[level];
+      points += found ? 2 : 1;
+      return found;
+    });
+    out.push(points);
+  }
+  return out;
+}
+
+/**
+ * Pure: should the next person be asked about the widest window first? Yes
+ * when that order costs fewer points for the people found so far (`tally`:
+ * how many at each index of probeCosts). A tie keeps the narrow order.
+ */
+export function widestFirstPays(tally, narrow, widest) {
+  let a = 0;
+  let b = 0;
+  (tally ?? []).forEach((n, i) => {
+    a += (Number(n) || 0) * (narrow[i] ?? 0);
+    b += (Number(n) || 0) * (widest[i] ?? 0);
+  });
+  return b < a;
 }

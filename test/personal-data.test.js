@@ -177,9 +177,16 @@ const KEYS = {
 };
 /** The locks withLock writes beside a key: a token and a time. */
 const LOCKS = { 'scan:state:lock': 'none', 'review:{id}:decisions:{s}:lock': 'none' };
-const ALL = { ...KEYS, ...LOCKS };
-const sample = (pattern) => pattern.replace(/\{(run|id)\}/g, '1762000000000').replace(/\{\w+\}/g, '3');
-const patternOf = (key) => Object.keys(ALL).find((p) => new RegExp(`^${p.replace(/\{(run|id)\}/g, '[^:]+').replace(/\{\w+\}/g, '\\d+')}$`).test(key));
+/**
+ * The two records of Jira's hourly limit (lib/hourly-limit.js, written
+ * through limitStore in store.js): the points this site spent this hour, and
+ * a passed administrator check kept two minutes under a hash, not the account ID.
+ */
+const LIMIT = { 'hourly-limit:spent': 'none', 'hourly-limit:admin:{hash}': 'none' };
+const ALL = { ...KEYS, ...LOCKS, ...LIMIT };
+const sample = (pattern) => pattern.replace(/\{(run|id)\}/g, '1762000000000').replace(/\{hash\}/g, '9f3a').replace(/\{\w+\}/g, '3');
+const patternOf = (key) =>
+  Object.keys(ALL).find((p) => new RegExp(`^${p.replace(/\{(run|id)\}/g, '[^:]+').replace(/\{hash\}/g, '[0-9a-f]+').replace(/\{\w+\}/g, '\\d+')}$`).test(key));
 const walked = (key) => personal.SOURCES.some((s) => (s.key ? s.key === key : key.startsWith(s.prefix)));
 
 test('every key the app writes is listed, and each is read by a source or holds no account ID', () => {

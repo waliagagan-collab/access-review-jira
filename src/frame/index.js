@@ -31,6 +31,14 @@ let reviews = [];
 // newest review stays selected.
 let wanted = null;
 
+/**
+ * A refused call as an error. `limited`: Jira's hourly limit for the app is
+ * used up, or Jira asked to slow down; the server's words say when to try
+ * again and are shown as they are.
+ */
+const refused = (res, fallback) => Object.assign(new Error(res?.error ?? fallback), { limited: Boolean(res?.limited) });
+const failText = (what, err) => (err?.limited ? err.message : `${what}: ${err?.message ?? 'no response'}.`);
+
 function selectWanted() {
   const sel = $('review');
   if (wanted && reviews.some((r) => r.id === wanted)) sel.value = wanted;
@@ -39,7 +47,7 @@ function selectWanted() {
 async function loadReviews() {
   try {
     const res = await invoke('getStatus');
-    if (res?.forbidden) throw new Error(res.error);
+    if (res?.forbidden || res?.limited) throw refused(res, 'refused');
     reviews = res?.reviews ?? [];
     const sel = $('review');
     sel.innerHTML = '';
@@ -56,7 +64,7 @@ async function loadReviews() {
     $('status').textContent = any ? '' : 'No review yet.';
     selectWanted();
   } catch (err) {
-    $('status').textContent = `Could not list reviews: ${err?.message ?? 'no response'}.`;
+    $('status').textContent = failText('Could not list reviews', err);
   }
 }
 
@@ -67,13 +75,14 @@ async function download(kind) {
   try {
     const reviewId = $('review').value;
     // A review arrives in pages; the first carries the record and the groups.
+    // Each page looks the names up in Jira (counted against the app's hourly limit).
     const first = await invoke('getReview', { reviewId, page: 0 });
-    if (!first?.ok) throw new Error(first?.error ?? 'could not read the review');
+    if (!first?.ok) throw refused(first, 'could not read the review');
     let rows = first.rows ?? [];
     for (let p = 1; p < (first.pages ?? 1); p++) {
       $('status').textContent = `Preparing… ${rows.length} users so far`;
       const res = await invoke('getReview', { reviewId, page: p });
-      if (!res?.ok) throw new Error(res?.error ?? 'could not read the review');
+      if (!res?.ok) throw refused(res, 'could not read the review');
       rows = rows.concat(res.rows ?? []);
     }
     const stats = decisionStats(rows, Object.fromEntries(rows.map((r) => [r.accountId, { decision: r.decision }])));
@@ -91,7 +100,7 @@ async function download(kind) {
     }
     $('status').textContent = `${rows.length} users.`;
   } catch (err) {
-    $('status').textContent = `Could not build the file: ${err?.message ?? 'no response'}.`;
+    $('status').textContent = failText('Could not build the file', err);
   } finally {
     buttons.forEach((b) => (b.disabled = false));
   }
