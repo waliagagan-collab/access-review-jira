@@ -200,3 +200,14 @@ The app now reports the account IDs it keeps to Atlassian once a week and erases
   keeps a count of points spent in the hour (`hourly-limit:spent`) and, for two minutes, a passed administrator check under a key made from a hash of the
   account ID (`hourly-limit:admin:<hash>`). Whether the tab's "Data stored" answer needs this is
   Gagan's to decide and submit.
+
+## Production 3.4.0, 4 December 2026 (evening)
+
+- Production deploy 3.4.0: a minor version, with the scopes and egress production already
+  had. It carries the count that repairs a double save (two functions adding at the same moment). 202 tests, lint clean. The production build was not opened on a site.
+- The deploy made Marketplace version 3.4.0 (build 2001090, app 285025617) with "Minor version
+  update". It now has the text below, set and read back from the form. Nothing else on the
+  listing was changed.
+- Release summary (65 / 80): Counts its hourly requests more exactly when two jobs run at once
+- Release notes: The app counts the requests it makes in each hour, to stay inside the limit Atlassian sets for an app. When two jobs added to that count at the same moment, one addition could be lost. The count now checks itself after each addition and adds again when needed. Nothing changes on the pages.
+- Not changed: the Privacy & Security tab and the privacy page on telcoma.app.
