@@ -251,44 +251,94 @@ export function sharesFor(tenantQ, shares = SHARES) {
   return { site: whole(shares.site), scan: whole(shares.scan), background: whole(shares.background), tenant: false };
 }
 
-/** What this site has spent in the current clock hour: `{ hour, scan, background, screen, tenantQ, until }`. */
-export async function readSpent(st, now, key = SPENT_KEY) {
-  const t = typeof now === 'function' ? now() : now;
+/**
+ * The count as stored, read once: the numbers of the current clock hour, and the marks of the
+ * last few additions (see addSpent). `answered` is false when storage did not answer.
+ */
+async function loadSpent(st, t, key) {
   const hour = hourOf(t);
   let saved = null;
+  let answered = true;
   try {
     saved = await st.get(key);
   } catch {
     // Storage did not answer: count from nothing rather than stop the work.
+    answered = false;
   }
   const same = saved && Number(saved.hour) === hour;
   const out = { hour, tenantQ: whole(saved?.tenantQ), until: same && Number(saved.until) > t ? Number(saved.until) : 0 };
   for (const kind of KINDS) out[kind] = same ? whole(saved[kind]) : 0;
-  return out;
+  const marks = same && Array.isArray(saved.marks) ? saved.marks.filter((m) => Number.isSafeInteger(m)).slice(0, MARKS_KEPT) : [];
+  return { out, marks, answered };
 }
 
+/** What this site has spent in the current clock hour: `{ hour, scan, background, screen, tenantQ, until }`. */
+export async function readSpent(st, now, key = SPENT_KEY) {
+  return (await loadSpent(st, typeof now === 'function' ? now() : now, key)).out;
+}
+
+/** The count keeps the marks of this many additions. */
+const MARKS_KEPT = 8;
+/** An addition that another writer wrote over is added again at most this many times in all. */
+const ADD_TRIES = 3;
 /**
- * Adds what was spent. Read again just before writing, so two calls at the
- * same moment lose little: the count is a guide, not a ledger. `extra`:
+ * How long work that can wait (a scan, background work) lets its write settle before it reads the
+ * count back, in milliseconds. A page's own calls ('screen') do not wait. A test may set it lower.
+ */
+export const tuning = { settleMs: 60 };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const sameCount = (a, b) => KINDS.every((k) => a.out[k] === b.out[k]) && a.out.hour === b.out.hour && a.marks.join() === b.marks.join();
+
+/**
+ * Adds what was spent. `extra`:
  *   tenantQ  the site's own quota, when a response named one (0 clears it)
  *   until    the product said the pool is used up, or nearly, until then
+ *
+ * The count is one record with only get and set, so two functions that add at the same moment
+ * both read the same number, and the second write would drop the first one's points. Each
+ * addition therefore leaves a mark, a random whole number, in the record, and the record carries
+ * the marks of the last few additions along. After writing, the record is read once more:
+ *   - the mark is there: the addition is in the count, whoever wrote last;
+ *   - the record is another writer's and the mark is not there: that writer read before this
+ *     addition and wrote over it, so it is added again, on top of what is stored now;
+ *   - the record is exactly what was read before the write: storage has not shown the write yet,
+ *     or does not keep it. Nothing is added again: counting twice would be the worse mistake.
+ * A writer that read before this addition can still write after the read back, and then the
+ * points are lost. Work that can wait makes that rare by reading back a moment later
+ * (`tuning.settleMs`); a page's call reads back at once, and its additions are small. The count
+ * is a guide, not a ledger. The marks say nothing about anyone.
  */
 export async function addSpent(st, now, points, kind = 'scan', extra = {}, key = SPENT_KEY) {
   const n = whole(points);
   const hasQ = extra.tenantQ !== undefined && extra.tenantQ !== null;
   const hasUntil = Number(extra.until) > 0;
   if (!n && !hasQ && !hasUntil) return null;
-  const cur = await readSpent(st, now, key);
-  const next = { hour: cur.hour };
-  for (const k of KINDS) next[k] = cur[k] + (k === kind ? n : 0);
-  const q = hasQ ? whole(extra.tenantQ) : cur.tenantQ;
-  if (q) next.tenantQ = q;
-  const until = Math.max(cur.until, hasUntil ? Number(extra.until) : 0);
-  if (until) next.until = until;
-  try {
-    await st.set(key, next, { ttl: SPENT_TTL });
-  } catch {
-    // Only the count.
+  const clock = typeof now === 'function' ? now : () => now;
+  const mark = 1 + Math.floor(Math.random() * 2_000_000_000);
+  const settle = kind === 'screen' ? 0 : Math.max(0, Number(tuning.settleMs) || 0);
+  let next = null;
+  for (let attempt = 0; attempt < ADD_TRIES; attempt++) {
+    const before = await loadSpent(st, clock(), key);
+    // Written over, and then carried along by a writer that had read it in time: it is in the count.
+    if (attempt > 0 && before.marks.includes(mark)) break;
+    const cur = before.out;
+    next = { hour: cur.hour };
+    for (const k of KINDS) next[k] = cur[k] + (k === kind ? n : 0);
+    const q = hasQ ? whole(extra.tenantQ) : cur.tenantQ;
+    if (q) next.tenantQ = q;
+    const until = Math.max(cur.until, hasUntil ? Number(extra.until) : 0);
+    if (until) next.until = until;
+    try {
+      await st.set(key, { ...next, marks: [mark, ...before.marks].slice(0, MARKS_KEPT) }, { ttl: SPENT_TTL });
+    } catch {
+      // Only the count.
+      return next;
+    }
+    if (attempt + 1 >= ADD_TRIES) break;
+    if (settle) await pause(settle * (0.75 + Math.random() * 0.5));
+    const after = await loadSpent(st, clock(), key);
+    if (!after.answered || after.out.hour !== cur.hour || after.marks.includes(mark) || sameCount(after, before)) break;
+    await pause(Math.random() * 15 * (attempt + 1));
   }
   return next;
 }

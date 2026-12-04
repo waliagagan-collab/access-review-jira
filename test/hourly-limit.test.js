@@ -8,6 +8,9 @@ const res = (status, headers = {}) => ({ status, ok: status >= 200 && status < 3
 const HOUR = 3_600_000;
 const T0 = 500_000 * HOUR + 10 * 60_000; // ten past a full hour
 
+// Work that can wait lets its write settle before it reads the count back. A test need not wait that long.
+hl.tuning.settleMs = 12;
+
 function memory() {
   const map = new Map();
   return { map, get: async (k) => map.get(k), set: async (k, v) => void map.set(k, structuredClone(v)) };
@@ -126,6 +129,107 @@ test('the count is kept per clock hour and starts again when the hour turns', as
   assert.deepEqual([spent.scan, spent.background, spent.screen], [500, 200, 30]);
   spent = await hl.readSpent(st, T0 + HOUR);
   assert.deepEqual([spent.scan, spent.background, spent.screen], [0, 0, 0]);
+});
+
+/** Storage where a read and a write each take a moment, as they do in Forge. */
+function slow(ms = 3) {
+  const map = new Map();
+  const wait = () => new Promise((r) => setTimeout(r, Math.random() * ms));
+  return {
+    map,
+    get: async (k) => (await wait(), structuredClone(map.get(k))),
+    set: async (k, v) => (await wait(), void map.set(k, structuredClone(v))),
+  };
+}
+
+test('two functions that add at the same moment both keep their points', async () => {
+  // Without the read back, the second write drops the first one's points: both read the same number.
+  // A storage call here takes at most 3 ms and the read back comes after 9 ms or more, so every clash is seen.
+  for (let round = 0; round < 15; round++) {
+    const st = slow();
+    await hl.addSpent(st, T0, 1000, 'scan');
+    await Promise.all([hl.addSpent(st, T0 + 1, 300, 'scan'), hl.addSpent(st, T0 + 1, 50, 'background'), hl.addSpent(st, T0 + 1, 7, 'scan')]);
+    const spent = await hl.readSpent(st, T0 + 2);
+    assert.deepEqual([spent.scan, spent.background], [1307, 50], `round ${round}`);
+  }
+});
+
+test('a page\'s call reads the count back at once and does not wait', async () => {
+  hl.tuning.settleMs = 400;
+  try {
+    const st = memory();
+    const began = Date.now();
+    await hl.addSpent(st, T0, 5, 'screen');
+    assert.ok(Date.now() - began < 200, 'no settle time for a screen');
+    assert.equal((await hl.readSpent(st, T0)).screen, 5);
+  } finally {
+    hl.tuning.settleMs = 12;
+  }
+});
+
+test('an addition another writer wrote over is added again, once, on top of what is stored', async () => {
+  const st = memory();
+  await hl.addSpent(st, T0, 1000, 'scan');
+  // Another function read the count before this addition, and writes after it.
+  const theirs = structuredClone(st.map.get(hl.SPENT_KEY));
+  let sets = 0;
+  const raced = {
+    get: st.get,
+    set: async (k, v, o) => {
+      await st.set(k, v, o);
+      if (++sets === 1) st.map.set(k, { ...theirs, scan: theirs.scan + 70, marks: [424242, ...theirs.marks] });
+    },
+  };
+  await hl.addSpent(raced, T0 + 1, 300, 'scan');
+  assert.equal((await hl.readSpent(st, T0 + 2)).scan, 1370, 'their 70 and these 300 are both there');
+  assert.equal(sets, 2, 'written once more, not three times');
+});
+
+test('a writer that read after an addition carries its mark along, so nothing is added twice', async () => {
+  const st = memory();
+  let sets = 0;
+  const followed = {
+    get: st.get,
+    set: async (k, v, o) => {
+      await st.set(k, v, o);
+      // Another function reads the record as just written, adds 40 and writes: the mark comes with it.
+      if (++sets === 1) st.map.set(k, { ...v, screen: v.screen + 40, marks: [515151, ...v.marks] });
+    },
+  };
+  await hl.addSpent(followed, T0, 300, 'scan');
+  const spent = await hl.readSpent(st, T0 + 1);
+  assert.deepEqual([spent.scan, spent.screen, sets], [300, 40, 1]);
+});
+
+test('storage that does not show a write, or does not keep it, is never counted twice', async () => {
+  // A read that still answers with the record as it was before the write.
+  const st = memory();
+  await hl.addSpent(st, T0, 1000, 'scan');
+  const old = structuredClone(st.map.get(hl.SPENT_KEY));
+  let sets = 0;
+  const stale = { get: async () => structuredClone(old), set: async (k, v) => (sets++, st.set(k, v)) };
+  await hl.addSpent(stale, T0 + 1, 300, 'scan');
+  assert.deepEqual([sets, st.map.get(hl.SPENT_KEY).scan], [1, 1300]);
+  // Storage that keeps nothing at all.
+  let writes = 0;
+  const none = { get: async () => undefined, set: async () => void writes++ };
+  assert.equal((await hl.addSpent(none, T0, 10, 'scan')).scan, 10);
+  assert.equal(writes, 1);
+});
+
+test('a count an earlier copy of this file wrote, with no marks, is added to as before', async () => {
+  const st = memory();
+  st.map.set(hl.SPENT_KEY, { hour: hl.hourOf(T0), scan: 500, background: 20, screen: 0 });
+  const next = await hl.addSpent(st, T0, 100, 'scan');
+  assert.deepEqual(next, { hour: hl.hourOf(T0), scan: 600, background: 20, screen: 0 }, 'the answer has the numbers only');
+  const stored = st.map.get(hl.SPENT_KEY);
+  assert.deepEqual([stored.scan, stored.marks.length, Number.isSafeInteger(stored.marks[0])], [600, 1, true]);
+  // The marks are whole numbers, at most eight of them, and start again with the hour.
+  for (let i = 0; i < 12; i++) await hl.addSpent(st, T0 + i, 1, 'screen');
+  assert.equal(st.map.get(hl.SPENT_KEY).marks.length, 8);
+  await hl.addSpent(st, T0 + HOUR, 5, 'scan');
+  assert.deepEqual([st.map.get(hl.SPENT_KEY).scan, st.map.get(hl.SPENT_KEY).marks.length], [5, 1]);
+  assert.deepEqual(Object.keys(await hl.readSpent(st, T0 + HOUR)).sort(), ['background', 'hour', 'scan', 'screen', 'tenantQ', 'until'], 'reading the count gives no marks');
 });
 
 test('each kind of work keeps to its part, and the site to its ceiling', () => {
